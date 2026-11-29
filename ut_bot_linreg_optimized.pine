@@ -1,0 +1,127 @@
+//@version=6
+// UT Bot + LinReg Candles - OPTIMIZED (local copy, NOT saved to TradingView)
+// Changes vs "UT Bot + LinReg Trend Strategy (Dynamic ATR TP/SL) 4":
+//  1. Sell leg defaults 3.0 / ATR 10 (was 2.0 / ATR 1 = pure noise)
+//  2. Optional shorts toggle (long side is the proven edge on NIFTY)
+//  3. Non-repainting higher-timeframe LinReg trend filter
+//  4. Session filter (IST) + optional end-of-day flatten
+//  5. Cooldown after a stop-out to stop whipsaw re-entries
+strategy("UT Bot + LinReg Optimized", overlay=true, default_qty_type=strategy.fixed, default_qty_value=1,
+     calc_on_every_tick=false, process_orders_on_close=true, initial_capital=100000)
+
+g1 = "UT Bot - Buy Leg"
+buyKey    = input.float(3.0, "Buy Key Value", group=g1)
+buyAtrLen = input.int(300, "Buy ATR Period", group=g1)
+g2 = "UT Bot - Sell Leg"
+sellKey    = input.float(3.0, "Sell Key Value", group=g2)
+sellAtrLen = input.int(10, "Sell ATR Period", group=g2)
+g3 = "Linear Regression Candles"
+lrLen  = input.int(8, "Linear Regression Length", group=g3)
+smooth = input.int(6, "Signal Smoothing", group=g3)
+useSma = input.bool(true, "SMA signal (off = EMA)", group=g3)
+g4 = "ATR Stop / Trail"
+atrLen   = input.int(14, "ATR Period (SL/Trail)", group=g4)
+slMult   = input.float(2.0, "Initial Stop ATR x", group=g4)
+trailMult= input.float(2.0, "Trailing Stop ATR x", group=g4)
+g5 = "Filters"
+allowShort = input.bool(true,  "Allow Shorts", group=g5)
+useHtf     = input.bool(true,  "Higher-TF LinReg trend filter", group=g5)
+htf        = input.timeframe("60", "Filter timeframe", group=g5)
+useSess    = input.bool(true,  "Session filter (IST)", group=g5)
+sess       = input.session("0930-1500", "Entry window", group=g5)
+eodFlat    = input.bool(false, "Flatten at 15:15 IST", group=g5)
+cooldown   = input.int(3, "Bars to wait after stop-out", minval=0, group=g5)
+g6 = "Alert JSON"
+symbolTag  = input.string("MES", "Symbol Tag", group=g6)
+qty        = input.int(1, "Order Qty", group=g6)
+accountTag = input.string("myaccount", "Account Tag", group=g6)
+
+utBot(key, len, float src) =>
+    nLoss = key * ta.atr(len)
+    var float stop = 0.0
+    prev = nz(stop[1], 0.0)
+    stop := src > prev and src[1] > prev ? math.max(prev, src - nLoss) : src < prev and src[1] < prev ? math.min(prev, src + nLoss) : src > prev ? src - nLoss : src + nLoss
+    crossUp = ta.crossover(src, stop)
+    crossDn = ta.crossunder(src, stop)
+    [src > stop and crossUp, src < stop and crossDn]
+
+[utBuy, _]  = utBot(buyKey, buyAtrLen, close)
+[_, utSell] = utBot(sellKey, sellAtrLen, close)
+
+lrO = ta.linreg(open, lrLen, 0)
+lrH = ta.linreg(high, lrLen, 0)
+lrL = ta.linreg(low, lrLen, 0)
+lrC = ta.linreg(close, lrLen, 0)
+smaSig = ta.sma(lrC, smooth)
+emaSig = ta.ema(lrC, smooth)
+sig = useSma ? smaSig : emaSig
+lrGreen = lrO < lrC
+lrRed   = not lrGreen
+
+plotcandle(lrGreen ? lrO : na, lrGreen ? lrH : na, lrGreen ? lrL : na, lrGreen ? lrC : na, title="LinReg Green", color=color.green, wickcolor=color.green, bordercolor=color.green)
+plotcandle(lrGreen ? na : lrO, lrGreen ? na : lrH, lrGreen ? na : lrL, lrGreen ? na : lrC, title="LinReg Red", color=color.red, wickcolor=color.red, bordercolor=color.red)
+plot(sig, "Blue Line", color=color.blue, linewidth=2)
+
+// Non-repainting HTF trend: previous CLOSED htf bar, lookahead_on + [1]
+htfTrend(int len, int sm, bool sma) =>
+    c = ta.linreg(close, len, 0)
+    sm1 = ta.sma(c, sm)
+    em1 = ta.ema(c, sm)
+    s = sma ? sm1 : em1
+    c > s ? 1 : -1
+htfDir = request.security(syminfo.tickerid, htf, htfTrend(lrLen, smooth, useSma)[1], lookahead=barmerge.lookahead_on)
+
+inSess = not useSess or not na(time(timeframe.period, sess, "Asia/Kolkata"))
+htfLongOk  = not useHtf or htfDir == 1
+htfShortOk = not useHtf or htfDir == -1
+
+var int lastStopBar = -1000
+coolOk = bar_index - lastStopBar > cooldown
+
+longCond  = barstate.isconfirmed and utBuy  and lrGreen and lrC > sig and inSess and htfLongOk  and coolOk
+shortCond = barstate.isconfirmed and allowShort and utSell and lrRed and lrC < sig and inSess and htfShortOk and coolOk
+
+exitLongTrend  = barstate.isconfirmed and lrRed   and lrC < sig
+exitShortTrend = barstate.isconfirmed and lrGreen and lrC > sig
+
+atr = ta.atr(atrLen)
+var float trail = na
+var float hh = na
+var float ll = na
+if longCond
+    hh := high
+    trail := close - slMult * atr
+if shortCond
+    ll := low
+    trail := close + slMult * atr
+if strategy.position_size > 0
+    hh := math.max(nz(hh), high)
+    trail := math.max(nz(trail), hh - trailMult * atr)
+if strategy.position_size < 0
+    ll := math.min(nz(ll), low)
+    trail := math.min(nz(trail), ll + trailMult * atr)
+
+stopLong  = strategy.position_size > 0 and close < trail
+stopShort = strategy.position_size < 0 and close > trail
+isEod = eodFlat and not na(time(timeframe.period, "1515-1530", "Asia/Kolkata"))
+plot(strategy.position_size != 0 ? trail : na, "ATR Trail", color=color.orange, style=plot.style_linebr, linewidth=2)
+
+buyMsg   = '{"ticker":"' + symbolTag + '","action":"buy","qty":' + str.tostring(qty) + ',"account":"' + accountTag + '","signal":"entry"}'
+sellMsg  = '{"ticker":"' + symbolTag + '","action":"sell","qty":' + str.tostring(qty) + ',"account":"' + accountTag + '","signal":"entry"}'
+closeMsg = '{"ticker":"' + symbolTag + '","action":"close","qty":' + str.tostring(qty) + ',"account":"' + accountTag + '","signal":"exit"}'
+
+if longCond
+    strategy.entry("Long", strategy.long, alert_message=buyMsg)
+if shortCond
+    strategy.entry("Short", strategy.short, alert_message=sellMsg)
+if exitLongTrend or stopLong or (isEod and strategy.position_size > 0)
+    if stopLong
+        lastStopBar := bar_index
+    strategy.close("Long", alert_message=closeMsg)
+if exitShortTrend or stopShort or (isEod and strategy.position_size < 0)
+    if stopShort
+        lastStopBar := bar_index
+    strategy.close("Short", alert_message=closeMsg)
+
+plotshape(longCond, "Buy", location.belowbar, color.green, shape.labelup, text="BUY", textcolor=color.white, size=size.small)
+plotshape(shortCond, "Sell", location.abovebar, color.red, shape.labeldown, text="SELL", textcolor=color.white, size=size.small)
