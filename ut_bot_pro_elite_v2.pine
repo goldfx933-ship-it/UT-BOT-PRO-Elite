@@ -1,0 +1,409 @@
+//@version=6
+indicator("UT Bot Pro Elite Dashboard", overlay=true, max_labels_count=500, max_lines_count=500, max_bars_back=5000)
+
+// =========================
+// Inputs
+// =========================
+groupUT = "UT Bot"
+aBuy          = input.float(2, "Buy Sensitivity (Multiplier)", group=groupUT, minval=0)
+cBuy          = input.int(1, "Buy ATR Period (0 = disable)", group=groupUT, minval=0)
+aSell         = input.float(2, "Sell Sensitivity (Multiplier)", group=groupUT, minval=0)
+cSell         = input.int(1, "Sell ATR Period (0 = disable)", group=groupUT, minval=0)
+showTrailBuy  = input.bool(false, "Show Buy Trailing Line", group=groupUT)
+showTrailSell = input.bool(false, "Show Sell Trailing Line", group=groupUT)
+
+groupLR = "LinReg"
+signalLength = input.int(7, "Signal Smoothing", minval=1, maxval=200, group=groupLR)
+smaSignal    = input.bool(true, "Simple MA (Signal Line)", group=groupLR)
+useLinReg    = input.bool(true, "Use LinReg", group=groupLR)
+linregLength = input.int(11, "Linear Regression Length", minval=1, maxval=200, group=groupLR)
+
+groupZones = "Longevity Zones"
+showZones       = input.bool(true, "Show Longevity Zones", group=groupZones)
+lenZ            = input.int(5, "Longevity Length", group=groupZones, minval=1)
+colUpper        = input.color(color.new(color.red, 75), "Upper Zone Color", group=groupZones)
+colLower        = input.color(color.new(color.green, 75), "Lower Zone Color", group=groupZones)
+labPos          = input.string("LastBar", "Labels Position", options=["Root", "LastBar"], group=groupZones)
+labelsAtLastBar = labPos == "LastBar"
+labelOffsetBars = input.int(10, "Label Offset (bars)", group=groupZones, minval=10, maxval=500)
+
+groupSR = "Support & Resistance"
+showSR = input.bool(true, "Show Support & Resistance Lines", group=groupSR)
+
+groupDash = "Dashboard"
+dashOn        = input.bool(true, "Dashboard Panel", group=groupDash)
+dashColor     = input.color(color.new(#8fd46d, 80), "Panel Background", inline="dash", group=groupDash)
+dashTextColor = input.color(color.white, "Text Color", inline="dash", group=groupDash)
+volMaLen      = input.int(20, "Volume MA Length", group=groupDash, minval=1)
+panelPlacement = input.string("Top-Right", "Dashboard Placement", options=["Top-Right", "Top-Left", "Bottom-Right", "Bottom-Left", "Bottom-Center"], group=groupDash)
+
+groupMkt = "Market Condition"
+adxLen      = input.int(14, "ADX Length", group=groupMkt, minval=1)
+adxTrendLvl = input.float(25, "ADX: Trending above", group=groupMkt, minval=5)
+adxRangeLvl = input.float(20, "ADX: Ranging below", group=groupMkt, minval=5)
+mktEmaLen   = input.int(50, "Trend EMA Length", group=groupMkt, minval=2)
+volExpMult  = input.float(1.5, "Volatile if ATR > avg x", group=groupMkt, minval=1.0, step=0.1)
+
+groupOsc = "Oscillator Settings"
+macdFastLen   = input.int(12, "MACD Fast Length", group=groupOsc)
+macdSlowLen   = input.int(26, "MACD Slow Length", group=groupOsc)
+macdSignalLen = input.int(9, "MACD Signal Length", group=groupOsc)
+stochLen      = input.int(14, "Stochastic Length", group=groupOsc)
+stochKSmooth  = input.int(3, "Stoch K Smoothing", group=groupOsc)
+stochDSmooth  = input.int(3, "Stoch D Smoothing", group=groupOsc)
+
+// =========================
+// UT Bot
+// =========================
+buyEnabled  = cBuy > 0 and aBuy > 0
+sellEnabled = cSell > 0 and aSell > 0
+
+emaBuy   = ta.ema(close, 1)
+atrBuy   = buyEnabled ? ta.atr(cBuy) : na
+nLossBuy = buyEnabled ? aBuy * atrBuy : na
+var float trailBuy = na
+if buyEnabled
+    if na(trailBuy[1])
+        trailBuy := close - nLossBuy
+    else if close > trailBuy[1] and close[1] > trailBuy[1]
+        trailBuy := math.max(trailBuy[1], close - nLossBuy)
+    else if close < trailBuy[1] and close[1] < trailBuy[1]
+        trailBuy := math.min(trailBuy[1], close + nLossBuy)
+    else
+        trailBuy := close > trailBuy[1] ? close - nLossBuy : close + nLossBuy
+else
+    trailBuy := na
+
+emaSell   = ta.ema(close, 1)
+atrSell   = sellEnabled ? ta.atr(cSell) : na
+nLossSell = sellEnabled ? aSell * atrSell : na
+var float trailSell = na
+if sellEnabled
+    if na(trailSell[1])
+        trailSell := close + nLossSell
+    else if close > trailSell[1] and close[1] > trailSell[1]
+        trailSell := math.max(trailSell[1], close - nLossSell)
+    else if close < trailSell[1] and close[1] < trailSell[1]
+        trailSell := math.min(trailSell[1], close + nLossSell)
+    else
+        trailSell := close > trailSell[1] ? close - nLossSell : close + nLossSell
+else
+    trailSell := na
+
+// Compute crossovers every bar, then gate by flags
+buyCross  = ta.crossover(emaBuy, trailBuy)
+sellCross = ta.crossover(trailSell, emaSell)
+
+buySignalRaw  = buyEnabled and close > trailBuy and buyCross
+sellSignalRaw = sellEnabled and close < trailSell and sellCross
+buySignal     = buySignalRaw and barstate.isconfirmed
+sellSignal    = sellSignalRaw and barstate.isconfirmed
+
+// One-signal position state: 0 = flat, 1 = long, -1 = short
+var int posState = 0
+buyConfirmed  = buySignal and posState <= 0
+sellConfirmed = sellSignal and posState >= 0
+if buyConfirmed
+    posState := 1
+else if sellConfirmed
+    posState := -1
+
+plotshape(buySignalRaw, title="UT Buy", style=shape.labelup, location=location.belowbar, color=color.green, textcolor=color.white, size=size.tiny, text="Buy")
+plotshape(sellSignalRaw, title="UT Sell", style=shape.labeldown, location=location.abovebar, color=color.red, textcolor=color.white, size=size.tiny, text="Sell")
+
+utColor = buySignalRaw ? color.new(color.green, 75) : sellSignalRaw ? color.new(color.red, 75) : na
+barcolor(utColor)
+
+plot(showTrailBuy and buyEnabled ? trailBuy : na, title="UT Bot Buy Trail", color=color.green, linewidth=1)
+plot(showTrailSell and sellEnabled ? trailSell : na, title="UT Bot Sell Trail", color=color.red, linewidth=1)
+
+alertcondition(buyConfirmed, title="UT Long", message="UT Long")
+alertcondition(sellConfirmed, title="UT Short", message="UT Short")
+
+// =========================
+// LinReg Candles + Signal
+// =========================
+bOpen   = useLinReg ? ta.linreg(open, linregLength, 0) : open
+bHigh   = useLinReg ? ta.linreg(high, linregLength, 0) : high
+bLow    = useLinReg ? ta.linreg(low, linregLength, 0) : low
+bClose  = useLinReg ? ta.linreg(close, linregLength, 0) : close
+lrSignal = smaSignal ? ta.sma(bClose, signalLength) : ta.ema(bClose, signalLength)
+inLong  = posState == 1
+inShort = posState == -1
+isFlat  = posState == 0
+dirUp   = bClose >= bOpen
+flatUp  = isFlat and dirUp
+flatDn  = isFlat and not dirUp
+plotcandle(inLong ? bOpen : na, inLong ? bHigh : na, inLong ? bLow : na, inLong ? bClose : na, title="LinReg Long (regime)", color=color.green, wickcolor=color.green, bordercolor=color.green)
+plotcandle(inShort ? bOpen : na, inShort ? bHigh : na, inShort ? bLow : na, inShort ? bClose : na, title="LinReg Short (regime)", color=color.red, wickcolor=color.red, bordercolor=color.red)
+plotcandle(flatUp ? bOpen : na, flatUp ? bHigh : na, flatUp ? bLow : na, flatUp ? bClose : na, title="LinReg Flat Green", color=color.green, wickcolor=color.green, bordercolor=color.green)
+plotcandle(flatDn ? bOpen : na, flatDn ? bHigh : na, flatDn ? bLow : na, flatDn ? bClose : na, title="LinReg Flat Red", color=color.red, wickcolor=color.red, bordercolor=color.red)
+plot(lrSignal, color=color.blue, linewidth=2, title="LinReg Signal")
+
+// =========================
+// Longevity Zones
+// =========================
+type level
+    float top
+    float bot
+    int   start
+
+type drawing
+    line top
+    line bot
+    linefill fill
+    label lbl
+
+var array<level>   upperZones = array.new<level>()
+var array<level>   lowerZones = array.new<level>()
+var array<drawing> upperDraw  = array.new<drawing>()
+var array<drawing> lowerDraw  = array.new<drawing>()
+
+hiZ = ta.highest(lenZ)
+loZ = ta.lowest(lenZ)
+highPivot = high[1] == hiZ[1] and high < hiZ
+lowPivot  = low[1] == loZ[1] and low > loZ
+halfATR   = ta.atr(20) * 0.5
+
+if showZones
+    if highPivot
+        array.push(upperZones, level.new(hiZ, hiZ - halfATR, bar_index - 1))
+    if lowPivot
+        array.push(lowerZones, level.new(loZ + halfATR, loZ, bar_index - 1))
+    if array.size(upperZones) > 10
+        array.shift(upperZones)
+    if array.size(lowerZones) > 10
+        array.shift(lowerZones)
+    if array.size(upperZones) > 0
+        for i = array.size(upperZones) - 1 to 0
+            zUp = array.get(upperZones, i)
+            if high > zUp.top and bar_index > zUp.start
+                array.remove(upperZones, i)
+    if array.size(lowerZones) > 0
+        for i = array.size(lowerZones) - 1 to 0
+            zLo = array.get(lowerZones, i)
+            if low < zLo.bot and bar_index > zLo.start
+                array.remove(lowerZones, i)
+
+// Duration text helper
+durationText(int dur) =>
+    daysTot = int(dur * (timeframe.in_seconds(timeframe.period) / 86400))
+    daysTot >= 365 ? str.tostring(int(daysTot / 365)) + " Y (" + str.tostring(dur) + " bars)" : daysTot >= 30 ? str.tostring(int(daysTot / 30)) + " M (" + str.tostring(dur) + " bars)" : str.tostring(daysTot) + " D (" + str.tostring(dur) + " bars)"
+
+clearDrawings(array<drawing> arr) =>
+    if array.size(arr) > 0
+        for i = 0 to array.size(arr) - 1
+            dr = array.get(arr, i)
+            line.delete(dr.top)
+            line.delete(dr.bot)
+            if not na(dr.fill)
+                linefill.delete(dr.fill)
+            label.delete(dr.lbl)
+        array.clear(arr)
+
+drawZones(array<level> zones, array<drawing> store, color zoneColor) =>
+    if array.size(zones) > 0
+        for i = 0 to array.size(zones) - 1
+            z  = array.get(zones, i)
+            l1 = line.new(z.start, z.top, bar_index, z.top, color=zoneColor, width=8)
+            l2 = line.new(z.start, z.bot, bar_index, z.bot, color=zoneColor, width=8)
+            f  = linefill.new(l1, l2, color=zoneColor)
+            lx = labelsAtLastBar ? bar_index + labelOffsetBars : z.start
+            ly = (z.top + z.bot) / 2
+            lb = label.new(lx, ly, durationText(bar_index - z.start), style=label.style_label_center, textcolor=color.white, color=color.black)
+            array.push(store, drawing.new(l1, l2, f, lb))
+
+if barstate.islast
+    clearDrawings(upperDraw)
+    clearDrawings(lowerDraw)
+    if showZones
+        drawZones(upperZones, upperDraw, colUpper)
+        drawZones(lowerZones, lowerDraw, colLower)
+
+// =========================
+// Support & Resistance
+// =========================
+h1000 = ta.highest(high, 1000)
+h750  = ta.highest(high, 750)
+h500  = ta.highest(high, 500)
+h250  = ta.highest(high, 250)
+h100  = ta.highest(high, 100)
+h50   = ta.highest(high, 50)
+h10   = ta.highest(high, 10)
+l1000 = ta.lowest(low, 1000)
+l750  = ta.lowest(low, 750)
+l500  = ta.lowest(low, 500)
+l250  = ta.lowest(low, 250)
+l100  = ta.lowest(low, 100)
+l50   = ta.lowest(low, 50)
+l10   = ta.lowest(low, 10)
+plot(showSR ? h1000 : na, title="R1", color=close > h1000 ? color.green : color.red, linewidth=1, offset=-9999, trackprice=true)
+plot(showSR ? h750 : na, title="R2", color=close > h750 ? color.green : color.red, linewidth=1, offset=-9999, trackprice=true)
+plot(showSR ? h500 : na, title="R3", color=close > h500 ? color.green : color.red, linewidth=1, offset=-9999, trackprice=true)
+plot(showSR ? h250 : na, title="R4", color=close > h250 ? color.green : color.red, linewidth=1, offset=-9999, trackprice=true)
+plot(showSR ? h100 : na, title="R5", color=close > h100 ? color.green : color.red, linewidth=1, offset=-9999, trackprice=true)
+plot(showSR ? h50 : na, title="R6", color=close > h50 ? color.green : color.red, linewidth=1, offset=-9999, trackprice=true)
+plot(showSR ? h10 : na, title="R7", color=close > h10 ? color.green : color.red, linewidth=1, offset=-9999, trackprice=true)
+plot(showSR ? l1000 : na, title="S1", color=close > l1000 ? color.green : color.red, linewidth=1, offset=-9999, trackprice=true)
+plot(showSR ? l750 : na, title="S2", color=close > l750 ? color.green : color.red, linewidth=1, offset=-9999, trackprice=true)
+plot(showSR ? l500 : na, title="S3", color=close > l500 ? color.green : color.red, linewidth=1, offset=-9999, trackprice=true)
+plot(showSR ? l250 : na, title="S4", color=close > l250 ? color.green : color.red, linewidth=1, offset=-9999, trackprice=true)
+plot(showSR ? l100 : na, title="S5", color=close > l100 ? color.green : color.red, linewidth=1, offset=-9999, trackprice=true)
+plot(showSR ? l50 : na, title="S6", color=close > l50 ? color.green : color.red, linewidth=1, offset=-9999, trackprice=true)
+plot(showSR ? l10 : na, title="S7", color=close > l10 ? color.green : color.red, linewidth=1, offset=-9999, trackprice=true)
+
+// =========================
+// Dashboard calculations
+// =========================
+emaTrendTf(string tf) =>
+    emaFast = request.security(syminfo.tickerid, tf, ta.ema(close, 9), barmerge.gaps_off, barmerge.lookahead_off)
+    emaSlow = request.security(syminfo.tickerid, tf, ta.ema(close, 21), barmerge.gaps_off, barmerge.lookahead_off)
+    emaFast > emaSlow ? "🟢 BULL" : emaFast < emaSlow ? "🔴 BEAR" : "— FLAT"
+
+calcVol() =>
+    _atr  = ta.atr(14)
+    _std2 = 2.0 * ta.stdev(_atr, 20)
+    _sma  = ta.sma(_atr, 20)
+    topB  = _sma + _std2
+    botB  = _sma - _std2
+    nz(30.0 + 40.0 * ((_atr - botB) / math.max(1e-10, topB - botB)), 50)
+
+trend1m  = emaTrendTf("1")
+trend5m  = emaTrendTf("5")
+trend15m = emaTrendTf("15")
+trend30m = emaTrendTf("30")
+trend1h  = emaTrendTf("60")
+trend2h  = emaTrendTf("120")
+trend4h  = emaTrendTf("240")
+trend1d  = emaTrendTf("D")
+trend1w  = emaTrendTf("W")
+trend1M  = emaTrendTf("M")
+
+volNow   = volume
+volMA    = ta.sma(volume, volMaLen)
+volBias  = volNow > volMA ? "🟢 Above Avg" : volNow < volMA ? "🔴 Below Avg" : "— Avg"
+vwapVal  = ta.vwap(close)
+vwapPos  = close > vwapVal ? "🟢 Price Above" : "🔴 Price Below"
+[macdLine, macdSig, macdHist] = ta.macd(close, macdFastLen, macdSlowLen, macdSignalLen)
+macdBias = macdLine > macdSig ? "🟢 Bullish" : "🔴 Bearish"
+kVal     = ta.sma(ta.stoch(close, high, low, stochLen), stochKSmooth)
+dVal     = ta.sma(kVal, stochDSmooth)
+stochPos = kVal > dVal ? "🟢 Up" : "🔴 Down"
+stochState = stochPos + " but " + (kVal > 80 ? "Overbought" : kVal < 20 ? "Oversold" : "Neutral")
+atrNow   = ta.atr(14)
+atrSma20 = ta.sma(atrNow, 20)
+atrHiLo  = atrNow > atrSma20 * 1.20 ? "🟢 High" : atrNow < atrSma20 * 0.80 ? "🔴 Low" : "— Mid"
+rsiVal   = ta.rsi(close, 14)
+volPct   = calcVol()
+
+dOpen  = request.security(syminfo.tickerid, "D", open)
+dClose = request.security(syminfo.tickerid, "D", close)
+dHigh  = request.security(syminfo.tickerid, "D", high)
+dLow   = request.security(syminfo.tickerid, "D", low)
+pHigh  = request.security(syminfo.tickerid, "D", high[1])
+pLow   = request.security(syminfo.tickerid, "D", low[1])
+pOpen  = request.security(syminfo.tickerid, "D", open[1])
+pClose = request.security(syminfo.tickerid, "D", close[1])
+todayDirection   = dClose > dOpen ? "🟢↑" : dClose < dOpen ? "🔴↓" : "➖"
+prevDayDirection = pClose > pOpen ? "🟢↑" : pClose < pOpen ? "🔴↓" : "➖"
+todayRangePerc   = (dHigh - dLow) / math.max(dLow, syminfo.mintick) * 100
+prevRangePerc    = (pHigh - pLow) / math.max(pLow, syminfo.mintick) * 100
+
+atrTpStr  = posState == 1 and buyEnabled ? str.tostring(trailBuy, "#.#####") : posState == -1 and sellEnabled ? str.tostring(trailSell, "#.#####") : "—"
+atrTpSide = posState == 1 ? " (BUY)" : posState == -1 ? " (SELL)" : ""
+
+// =========================
+// Market condition (regime)
+// =========================
+[diPlus, diMinus, adxVal] = ta.dmi(adxLen, adxLen)
+mktEma        = ta.ema(close, mktEmaLen)
+emaF9         = ta.ema(close, 9)
+emaS21        = ta.ema(close, 21)
+bullDI        = diPlus > diMinus
+aboveTrendEma = close > mktEma
+isTrending    = adxVal >= adxTrendLvl
+isRanging     = adxVal < adxRangeLvl
+isVolatile    = atrNow > atrSma20 * volExpMult
+
+// 7 independent checks, each +1 bullish / -1 bearish (UT position can be 0)
+voteScore = (close > vwapVal ? 1 : -1) + (macdLine > macdSig ? 1 : -1) + (kVal > dVal ? 1 : -1) + (rsiVal > 50 ? 1 : -1) + (emaF9 > emaS21 ? 1 : -1) + (aboveTrendEma ? 1 : -1) + posState
+voteTxt   = (voteScore > 0 ? "+" : "") + str.tostring(voteScore)
+biasStr   = voteScore >= 4 ? "🟢 BULLISH (" + voteTxt + ")" : voteScore <= -4 ? "🔴 BEARISH (" + voteTxt + ")" : "🟡 NEUTRAL (" + voteTxt + ")"
+
+marketState = isTrending ? (bullDI and aboveTrendEma ? "🟢 STRONG UPTREND" : not bullDI and not aboveTrendEma ? "🔴 STRONG DOWNTREND" : "🟠 TRENDING (MIXED)") : isRanging ? "🟡 RANGING / SIDEWAYS" : (bullDI ? "🟢 WEAK UPTREND" : "🔴 WEAK DOWNTREND")
+strengthTxt = "ADX " + str.tostring(adxVal, "#.#") + (isTrending ? " (Strong)" : isRanging ? " (Weak)" : " (Moderate)")
+volatilityState = isVolatile ? "⚡ EXPANDING" : atrNow < atrSma20 * 0.80 ? "💤 CONTRACTING" : "— NORMAL"
+rsiZone   = rsiVal > 70 ? "Overbought" : rsiVal < 30 ? "Oversold" : "Normal"
+tradeHint = isRanging ? "Range: fade extremes / wait" : isTrending ? "Trend: follow UT signals" : "Mixed: be selective"
+
+// =========================
+// Dashboard table
+// =========================
+tablePos(string p) =>
+    switch p
+        "Top-Left"      => position.top_left
+        "Bottom-Right"  => position.bottom_right
+        "Bottom-Left"   => position.bottom_left
+        "Bottom-Center" => position.bottom_center
+        => position.top_right
+
+addHeader(table t, int r, string txt) =>
+    table.cell(t, 0, r, txt, text_color=dashTextColor, text_size=size.small, text_halign=text.align_left, bgcolor=color.new(color.black, 60))
+    table.merge_cells(t, 0, r, 1, r)
+
+addRow(table t, int r, string lbl, string val) =>
+    table.cell(t, 0, r, lbl, text_color=dashTextColor, text_size=size.small, text_halign=text.align_left, bgcolor=dashColor)
+    table.cell(t, 1, r, val, text_color=dashTextColor, text_size=size.small, text_halign=text.align_left, bgcolor=dashColor)
+
+var table dashTable = na
+var string prevPlace = ""
+
+if barstate.islast
+    if not dashOn
+        if not na(dashTable)
+            table.delete(dashTable)
+            dashTable := na
+            prevPlace := ""
+    else
+        if na(dashTable) or panelPlacement != prevPlace
+            if not na(dashTable)
+                table.delete(dashTable)
+            dashTable := table.new(tablePos(panelPlacement), 2, 32, border_width=1)
+            prevPlace := panelPlacement
+        t = dashTable
+        addHeader(t, 0, "🧭 MARKET CONDITION")
+        addRow(t, 1, "State", marketState)
+        addRow(t, 2, "Trend Strength", strengthTxt)
+        addRow(t, 3, "Overall Bias", biasStr)
+        addRow(t, 4, "Volatility State", volatilityState)
+        addRow(t, 5, "RSI Zone", rsiZone)
+        addRow(t, 6, "Guide", tradeHint)
+
+        addHeader(t, 7, "📊 MARKET STATUS")
+        addRow(t, 8, "Volatility", str.tostring(volPct, "#.##") + "%")
+        addRow(t, 9, "Volume", str.tostring(volNow, "#.##") + " (" + volBias + ")")
+        addRow(t, 10, "VWAP vs Price", vwapPos)
+        addRow(t, 11, "MACD Bias", macdBias)
+        addRow(t, 12, "Stoch Bias", stochState)
+        addRow(t, 13, "RSI", str.tostring(rsiVal, "#.##"))
+
+        addHeader(t, 14, "📈 TREND (EMA 9/21) by timeframe")
+        addRow(t, 15, "1m", trend1m)
+        addRow(t, 16, "5m", trend5m)
+        addRow(t, 17, "15m", trend15m)
+        addRow(t, 18, "30m", trend30m)
+        addRow(t, 19, "1h", trend1h)
+        addRow(t, 20, "2h", trend2h)
+        addRow(t, 21, "4h", trend4h)
+        addRow(t, 22, "1D", trend1d)
+        addRow(t, 23, "1W", trend1w)
+        addRow(t, 24, "1M", trend1M)
+
+        addHeader(t, 25, "💰 PRICE POSITION")
+        addRow(t, 26, "Today's Range %", todayDirection + " " + str.tostring(todayRangePerc, "#.##"))
+        addRow(t, 27, "Yesterday's Range %", prevDayDirection + " " + str.tostring(prevRangePerc, "#.##"))
+        addRow(t, 28, "Yesterday's High", str.tostring(pHigh, "#.#####"))
+        addRow(t, 29, "Yesterday's Low", str.tostring(pLow, "#.#####"))
+
+        addRow(t, 30, "ATR state", atrHiLo + " (" + str.tostring(atrNow, "#.###") + ")")
+        addRow(t, 31, "ATR Trail stop" + atrTpSide, atrTpStr)
